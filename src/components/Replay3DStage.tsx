@@ -741,8 +741,14 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
 
   const pointHeadings = useMemo(() => {
     const n = smoothedCoords.length;
+    const HOLD_SPEED_MS = 1.2;
     const rawBearings: number[] = [];
     for (let i = 0; i < n; i++) {
+      const speedMs = runPoints[i]?.s ?? 0;
+      if (i > 0 && speedMs < HOLD_SPEED_MS) {
+        rawBearings.push(rawBearings[i - 1]);
+        continue;
+      }
       const a = smoothedCoords[Math.max(0, i - 2)];
       const b = smoothedCoords[Math.min(n - 1, i + 2)];
       const distSq = (b.lat - a.lat) ** 2 + (b.lng - a.lng) ** 2;
@@ -758,6 +764,10 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       if (smoothed.length < 3) break;
       const next = smoothed.slice();
       for (let i = 1; i < smoothed.length - 1; i++) {
+        if ((runPoints[i]?.s ?? 0) < HOLD_SPEED_MS) {
+          next[i] = next[i - 1];
+          continue;
+        }
         const r0 = (smoothed[i - 1] * Math.PI) / 180;
         const r1 = (smoothed[i] * Math.PI) / 180;
         const r2 = (smoothed[i + 1] * Math.PI) / 180;
@@ -770,7 +780,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       smoothed = next;
     }
     return smoothed;
-  }, [smoothedCoords]);
+  }, [smoothedCoords, runPoints]);
 
   const sampleAt = useCallback(
     (relSec: number): InterpolatedSample => {
