@@ -1,0 +1,590 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: /groups/{groupId}
+// Document ID: auto-generated Firestore ID
+// Fields (all required, no extraneous keys):
+//   - name: string (1..80) - Group display name
+//   - homeSpot: string (0..80) - Default local spot name
+//   - description: string (0..300) - Short group description or notes
+//   - inviteCode: string (matches ^[A-Z0-9-]{10,24}$) - Active secret invite code
+//   - ownerId: string (1..128, immutable) - Group owner Firebase Auth UID
+//   - createdAt: string (ISO 8601, 20..40, immutable) - Creation timestamp
+//   - updatedAt: string (ISO 8601, 20..40) - Last update timestamp
+//
+// Collection: /groups/{groupId}/members/{userId}
+// Document ID: {userId} (Firebase Auth UID)
+// Fields (7 required + 2 optional, no extraneous keys; no email/PII):
+//   - groupId: string (1..128, == path groupId, immutable) - Parent group ID
+//   - userId: string (1..128, == path userId, immutable) - Member Auth UID
+//   - displayName: string (1..60) - Public rider handle inside the group
+//   - boardOutlineColor: string (optional, 7 chars, ^#[0-9a-fA-F]{6}$) - Rider foilboard outline color
+//   - boardCenterColor: string (optional, 7 chars, ^#[0-9a-fA-F]{6}$) - Rider foilboard centerline color
+//   - role: string (enum: 'owner' | 'member', immutable) - Group role
+//   - inviteCode: string (0..24, immutable) - Invite code used ('' for owner)
+//   - joinedAt: string (ISO 8601, 20..40, immutable) - Join timestamp
+//   - updatedAt: string (ISO 8601, 20..40) - Last profile update timestamp
+//
+// Collection: /invites/{inviteCode}
+// Document ID: {inviteCode} (matches ^[A-Z0-9-]{10,24}$)
+// Fields (all required, no extraneous keys; immutable documents):
+//   - groupId: string (1..128) - Target group ID
+//   - groupName: string (1..80) - Group name preview
+//   - homeSpot: string (0..80) - Group home spot preview
+//   - ownerId: string (1..128) - Group owner Auth UID
+//   - createdAt: string (ISO 8601, 20..40) - Creation timestamp
+//
+// Collection: /userMemberships/{membershipId}
+// Document ID: {userId}_{groupId}
+// Fields (all required, no extraneous keys; owner-private):
+//   - userId: string (1..128, immutable) - Member Auth UID
+//   - groupId: string (1..128, immutable) - Joined group ID
+//   - groupName: string (1..80) - Cached group name
+//   - homeSpot: string (0..80) - Cached home spot
+//   - role: string (enum: 'owner' | 'member', immutable) - Mirrors member role
+//   - joinedAt: string (ISO 8601, 20..40, immutable) - Join timestamp
+//
+// Collection: /groups/{groupId}/sessions/{sessionId}
+// Document ID: auto-generated Firestore ID
+// Fields (all required, no extraneous keys):
+//   - groupId: string (1..128, == path groupId, immutable) - Parent group ID
+//   - ownerId: string (1..128, immutable) - Uploader Auth UID
+//   - riderName: string (1..60) - Rider display name
+//   - title: string (1..120) - Session title
+//   - startedAt: string (1..40, immutable) - Session start timestamp from GPX
+//   - fileName: string (1..160, immutable) - Original GPX filename
+//   - device: string (0..160, immutable) - GPS device name
+//   - spot: string (0..80) - Local spot name
+//   - startType: string (enum: 'dock' | 'beach' | 'flat' | 'wake' | 'other')
+//   - gearSetupId: string (0..128, mutable) - Optional personal quiver setup ID
+//   - frontWing: string (0..80) - Front wing model/size
+//   - stabilizer: string (0..80) - Stabilizer model/size
+//   - mast: string (0..80) - Mast length/model
+//   - board: string (0..80) - Board model/size
+//   - conditions: string (0..160) - Water/wind/tide conditions
+//   - notes: string (0..500) - Rider session notes
+//   - summary: map (18 telemetry keys with bounded key summary metrics, immutable)
+//   - runs: list (<= 60 DetectedRun maps, first item validated, immutable)
+//   - track: list (<= 850 TrackPoint maps, first item validated, immutable)
+//   - createdAt: string (ISO 8601, 20..40, immutable) - Creation timestamp
+//   - updatedAt: string (ISO 8601, 20..40) - Last metadata update timestamp
+//
+// Collection: /gearSetups/{gearId}
+// Document ID: auto-generated Firestore ID
+// Fields (all required, no extraneous keys; owner-private personal quiver):
+//   - ownerId: string (1..128, immutable) - Owner Firebase Auth UID
+//   - name: string (1..80) - Setup display name
+//   - frontWing: string (0..80) - Front wing model/size
+//   - stabilizer: string (0..80) - Stabilizer model/size
+//   - mast: string (0..80) - Mast length/model
+//   - board: string (0..80) - Board model/size
+//   - notes: string (0..300) - Fuselage, shim, or tuning notes
+//   - createdAt: string (ISO 8601, 20..40, immutable) - Creation timestamp
+//   - updatedAt: string (ISO 8601, 20..40) - Last update timestamp
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+//
+// Principals:
+//   - Unauth:        Unauthenticated request (request.auth == null)
+//   - AuthNonMember: Authenticated user who is not a member of the target group
+//   - Member:        Authenticated user with /groups/{g}/members/{uid}
+//   - SessionOwner:  Member whose uid == session.ownerId
+//   - GroupOwner:    Authenticated user whose uid == group.ownerId
+//
+// /groups/{groupId}:
+//   - get:    Member, GroupOwner
+//   - list:   GroupOwner (strictly filtered by ownerId == uid; no global list)
+//   - create: Authenticated user (setting ownerId == uid)
+//   - update: GroupOwner (ownerId/createdAt immutable; inviteCode change verified)
+//   - delete: none (false) - disabled to prevent orphaned subcollection takeover
+//
+// /groups/{groupId}/members/{userId}:
+//   - get:    Self (uid == userId) or Member
+//   - list:   Member
+//   - create: Self (owner self-add if GroupOwner, or member join with valid invite)
+//   - update: Self & Member (displayName, boardOutlineColor, boardCenterColor, updatedAt only)
+//   - delete: Self if role == 'member' (leave), or GroupOwner removing non-self
+//
+// /invites/{inviteCode}:
+//   - get:    Authenticated user (direct lookup by secret high-entropy code only)
+//   - list:   DENIED (false)
+//   - create: GroupOwner of target groupId (setting ownerId == uid)
+//   - update: DENIED (false)
+//   - delete: Invite ownerId or GroupOwner of target groupId
+//
+// /userMemberships/{membershipId}:
+//   - get:    Self (resource.data.userId == uid, or non-existent doc prefixed uid_)
+//   - list:   Self (resource.data.userId == uid)
+//   - create: Self (docId == uid_groupId, must be Member, role == member.role)
+//   - update: Self & Member (groupName + homeSpot cache refresh only)
+//   - delete: Self (allows leaving or cleaning up stale membership index)
+//
+// /groups/{groupId}/sessions/{sessionId}:
+//   - get:    Member
+//   - list:   Member (supports orderBy startedAt desc, limit 100)
+//   - create: Member (setting ownerId == uid, groupId == path groupId)
+//   - update: Member & SessionOwner (metadata fields, gearSetupId, updatedAt only)
+//   - delete: Member & (SessionOwner or GroupOwner)
+//
+// /gearSetups/{gearId}:
+//   - get:    Owner (resource.data.ownerId == uid)
+//   - list:   Owner (strictly filtered by ownerId == uid)
+//   - create: Authenticated user (setting ownerId == uid)
+//   - update: Owner (ownerId/createdAt immutable)
+//   - delete: Owner
+//
+// All other paths: DENIED by default.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged(field) {
+      return isAuthenticated() && request.resource.data[field] == request.auth.uid;
+    }
+
+    function uidNotModified(field) {
+      return request.resource.data[field] == resource.data[field];
+    }
+
+    function isGroupOwner(groupId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/groups/$(groupId)) &&
+        get(/databases/$(database)/documents/groups/$(groupId)).data.ownerId == request.auth.uid;
+    }
+
+    function isGroupMember(groupId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
+    }
+
+    function isStringInRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isStrMax(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidInviteCodeFormat(val) {
+      return val is string &&
+        val.size() >= 10 &&
+        val.size() <= 24 &&
+        val.matches('^[A-Z0-9-]{10,24}$');
+    }
+
+    function isValidIsoTimestamp(val) {
+      return val is string &&
+        val.size() >= 20 &&
+        val.size() <= 40 &&
+        val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$');
+    }
+
+    function hasExactKeys(data, allowedKeys) {
+      return data is map &&
+        data.keys().hasAll(allowedKeys) &&
+        data.keys().hasOnly(allowedKeys);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidPumpfoilGroup(data) {
+      return hasExactKeys(data, [
+          'name',
+          'homeSpot',
+          'description',
+          'inviteCode',
+          'ownerId',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isStringInRange(data.name, 1, 80) &&
+        isStrMax(data.homeSpot, 80) &&
+        isStrMax(data.description, 300) &&
+        isValidInviteCodeFormat(data.inviteCode) &&
+        isStringInRange(data.ownerId, 1, 128) &&
+        isValidIsoTimestamp(data.createdAt) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidGroupMember(data, groupId, userId) {
+      return data is map &&
+        data.keys().hasAll([
+          'groupId',
+          'userId',
+          'displayName',
+          'role',
+          'inviteCode',
+          'joinedAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'groupId',
+          'userId',
+          'displayName',
+          'boardOutlineColor',
+          'boardCenterColor',
+          'role',
+          'inviteCode',
+          'joinedAt',
+          'updatedAt'
+        ]) &&
+        isStringInRange(data.groupId, 1, 128) &&
+        data.groupId == groupId &&
+        isStringInRange(data.userId, 1, 128) &&
+        data.userId == userId &&
+        isStringInRange(data.displayName, 1, 60) &&
+        (!('boardOutlineColor' in data) || (data.boardOutlineColor is string && data.boardOutlineColor.size() == 7 && data.boardOutlineColor.matches('^#[0-9a-fA-F]{6}$'))) &&
+        (!('boardCenterColor' in data) || (data.boardCenterColor is string && data.boardCenterColor.size() == 7 && data.boardCenterColor.matches('^#[0-9a-fA-F]{6}$'))) &&
+        data.role in ['owner', 'member'] &&
+        isStrMax(data.inviteCode, 24) &&
+        isValidIsoTimestamp(data.joinedAt) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidGroupInvite(data) {
+      return hasExactKeys(data, [
+          'groupId',
+          'groupName',
+          'homeSpot',
+          'ownerId',
+          'createdAt'
+        ]) &&
+        isStringInRange(data.groupId, 1, 128) &&
+        isStringInRange(data.groupName, 1, 80) &&
+        isStrMax(data.homeSpot, 80) &&
+        isStringInRange(data.ownerId, 1, 128) &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidUserMembership(data) {
+      return hasExactKeys(data, [
+          'userId',
+          'groupId',
+          'groupName',
+          'homeSpot',
+          'role',
+          'joinedAt'
+        ]) &&
+        isStringInRange(data.userId, 1, 128) &&
+        isStringInRange(data.groupId, 1, 128) &&
+        isStringInRange(data.groupName, 1, 80) &&
+        isStrMax(data.homeSpot, 80) &&
+        data.role in ['owner', 'member'] &&
+        isValidIsoTimestamp(data.joinedAt);
+    }
+
+    function isValidGearSetup(data) {
+      return hasExactKeys(data, [
+          'ownerId',
+          'name',
+          'frontWing',
+          'stabilizer',
+          'mast',
+          'board',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isStringInRange(data.ownerId, 1, 128) &&
+        isStringInRange(data.name, 1, 80) &&
+        isStrMax(data.frontWing, 80) &&
+        isStrMax(data.stabilizer, 80) &&
+        isStrMax(data.mast, 80) &&
+        isStrMax(data.board, 80) &&
+        isStrMax(data.notes, 300) &&
+        isValidIsoTimestamp(data.createdAt) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    // Compact telemetry validators to stay well below Firestore's 1,000-expression limit
+    function isValidSessionSummary(s) {
+      return s is map &&
+        s.keys().size() == 18 &&
+        s.totalDurationSec is number && s.totalDurationSec >= 0 && s.totalDurationSec <= 604800 &&
+        s.totalDistanceM is number && s.totalDistanceM >= 0 && s.totalDistanceM <= 1000000 &&
+        s.activeFlightDurationSec is number && s.activeFlightDurationSec >= 0 && s.activeFlightDurationSec <= 604800 &&
+        s.activeFlightDistanceM is number && s.activeFlightDistanceM >= 0 && s.activeFlightDistanceM <= 1000000 &&
+        s.runCount is number && s.runCount >= 0 && s.runCount <= 1000 &&
+        s.attemptCount is number && s.attemptCount >= 0 && s.attemptCount <= 1000 &&
+        s.longestRunSec is number && s.longestRunSec >= 0 && s.longestRunSec <= 604800 &&
+        s.longestRunDistanceM is number && s.longestRunDistanceM >= 0 && s.longestRunDistanceM <= 1000000 &&
+        s.maxSpeedMs is number && s.maxSpeedMs >= 0 && s.maxSpeedMs <= 200 &&
+        s.avgFlightSpeedMs is number && s.avgFlightSpeedMs >= 0 && s.avgFlightSpeedMs <= 200 &&
+        s.avgGlideMetersPerPump is number && s.avgGlideMetersPerPump >= 0 && s.avgGlideMetersPerPump <= 200 &&
+        s.centerLat is number && s.centerLat >= -90 && s.centerLat <= 90 &&
+        s.centerLng is number && s.centerLng >= -180 && s.centerLng <= 180;
+    }
+
+    function isValidDetectedRun(r) {
+      return r is map &&
+        r.keys().size() == 24 &&
+        r.index is number && r.index >= 1 && r.index <= 60 &&
+        r.isFlight is bool &&
+        r.durationSec is number && r.durationSec >= 0 && r.durationSec <= 604800 &&
+        r.distanceM is number && r.distanceM >= 0 && r.distanceM <= 1000000 &&
+        r.maxSpeedMs is number && r.maxSpeedMs >= 0 && r.maxSpeedMs <= 200 &&
+        r.glideMetersPerPump is number && r.glideMetersPerPump >= 0 && r.glideMetersPerPump <= 200;
+    }
+
+    function isValidTrackPoint(p) {
+      return p is map &&
+        p.keys().size() == 10 &&
+        p.t is number && p.t >= 0 && p.t <= 604800 &&
+        p.lat is number && p.lat >= -90 && p.lat <= 90 &&
+        p.lng is number && p.lng >= -180 && p.lng <= 180 &&
+        p.r is number && p.r >= 0 && p.r <= 60;
+    }
+
+    function isValidPumpfoilSession(data, groupId) {
+      return hasExactKeys(data, [
+          'groupId',
+          'ownerId',
+          'riderName',
+          'title',
+          'startedAt',
+          'fileName',
+          'device',
+          'spot',
+          'startType',
+          'gearSetupId',
+          'frontWing',
+          'stabilizer',
+          'mast',
+          'board',
+          'conditions',
+          'notes',
+          'summary',
+          'runs',
+          'track',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.groupId is string && data.groupId == groupId && data.groupId.size() <= 128 &&
+        isStringInRange(data.ownerId, 1, 128) &&
+        isStringInRange(data.riderName, 1, 60) &&
+        isStringInRange(data.title, 1, 120) &&
+        isStringInRange(data.startedAt, 1, 40) &&
+        isStringInRange(data.fileName, 1, 160) &&
+        isStrMax(data.device, 160) &&
+        isStrMax(data.spot, 80) &&
+        data.startType in ['dock', 'beach', 'flat', 'wake', 'other'] &&
+        isStrMax(data.gearSetupId, 128) &&
+        isStrMax(data.frontWing, 80) &&
+        isStrMax(data.stabilizer, 80) &&
+        isStrMax(data.mast, 80) &&
+        isStrMax(data.board, 80) &&
+        isStrMax(data.conditions, 160) &&
+        isStrMax(data.notes, 500) &&
+        isValidSessionSummary(data.summary) &&
+        data.runs is list &&
+        data.runs.size() <= 60 &&
+        (data.runs.size() == 0 || isValidDetectedRun(data.runs[0])) &&
+        data.track is list &&
+        data.track.size() <= 4500 &&
+        (data.track.size() == 0 || isValidTrackPoint(data.track[0])) &&
+        isValidIsoTimestamp(data.createdAt) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Private local pumpfoil groups
+    match /groups/{groupId} {
+      allow get: if isGroupMember(groupId) ||
+        (isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid);
+
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isAuthenticated() &&
+        isValidPumpfoilGroup(request.resource.data) &&
+        uidUnchanged('ownerId');
+
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        resource.data.ownerId == request.auth.uid &&
+        isValidPumpfoilGroup(request.resource.data) &&
+        uidNotModified('ownerId') &&
+        areImmutableFieldsUnchanged(['ownerId', 'createdAt']) &&
+        (
+          request.resource.data.inviteCode == resource.data.inviteCode ||
+          (
+            exists(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)) &&
+            get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.groupId == groupId &&
+            get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.ownerId == request.auth.uid
+          )
+        );
+
+      allow delete: if false;
+
+      // Authoritative group membership roster
+      match /members/{userId} {
+        allow get: if isOwner(userId) || isGroupMember(groupId);
+
+        allow list: if isGroupMember(groupId);
+
+        allow create: if isOwner(userId) &&
+          isValidGroupMember(request.resource.data, groupId, userId) &&
+          (
+            (
+              request.resource.data.role == 'owner' &&
+              request.resource.data.inviteCode == '' &&
+              isGroupOwner(groupId)
+            ) ||
+            (
+              request.resource.data.role == 'member' &&
+              isValidInviteCodeFormat(request.resource.data.inviteCode) &&
+              exists(/databases/$(database)/documents/groups/$(groupId)) &&
+              exists(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)) &&
+              get(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode)).data.groupId == groupId &&
+              get(/databases/$(database)/documents/groups/$(groupId)).data.inviteCode == request.resource.data.inviteCode
+            )
+          );
+
+        allow update: if isOwner(userId) &&
+          isGroupMember(groupId) &&
+          isValidGroupMember(request.resource.data, groupId, userId) &&
+          areImmutableFieldsUnchanged(['groupId', 'userId', 'role', 'inviteCode', 'joinedAt']);
+
+        allow delete: if resource != null &&
+          (
+            (isOwner(userId) && resource.data.role == 'member') ||
+            (isGroupOwner(groupId) && userId != request.auth.uid)
+          );
+      }
+
+      // Shared GPX pumpfoil sessions scoped to group members
+      match /sessions/{sessionId} {
+        allow get, list: if isGroupMember(groupId);
+
+        allow create: if isGroupMember(groupId) &&
+          exists(/databases/$(database)/documents/groups/$(groupId)) &&
+          isValidPumpfoilSession(request.resource.data, groupId) &&
+          uidUnchanged('ownerId');
+
+        allow update: if isGroupMember(groupId) &&
+          resource != null &&
+          resource.data.ownerId == request.auth.uid &&
+          isValidPumpfoilSession(request.resource.data, groupId) &&
+          uidNotModified('ownerId') &&
+          areImmutableFieldsUnchanged([
+            'groupId',
+            'ownerId',
+            'fileName',
+            'device',
+            'startedAt',
+            'summary',
+            'runs',
+            'track',
+            'createdAt'
+          ]);
+
+        allow delete: if isGroupMember(groupId) &&
+          resource != null &&
+          (resource.data.ownerId == request.auth.uid || isGroupOwner(groupId));
+      }
+    }
+
+    // Secret invite code lookup table (direct get only; listing strictly prohibited)
+    match /invites/{inviteCode} {
+      allow get: if isAuthenticated();
+
+      allow list: if false;
+
+      allow create: if isAuthenticated() &&
+        isValidInviteCodeFormat(inviteCode) &&
+        isValidGroupInvite(request.resource.data) &&
+        uidUnchanged('ownerId') &&
+        isGroupOwner(request.resource.data.groupId);
+
+      allow update: if false;
+
+      allow delete: if isAuthenticated() &&
+        resource != null &&
+        (resource.data.ownerId == request.auth.uid || isGroupOwner(resource.data.groupId));
+    }
+
+    // Owner-private index of groups a user belongs to
+    match /userMemberships/{membershipId} {
+      allow list: if isAuthenticated() && resource.data.userId == request.auth.uid;
+
+      allow get: if isAuthenticated() && (
+        (
+          resource == null &&
+          membershipId.size() > request.auth.uid.size() + 1 &&
+          membershipId[0:request.auth.uid.size() + 1] == request.auth.uid + '_'
+        ) ||
+        (resource != null && resource.data.userId == request.auth.uid)
+      );
+
+      allow create: if isAuthenticated() &&
+        isValidUserMembership(request.resource.data) &&
+        uidUnchanged('userId') &&
+        membershipId == request.auth.uid + '_' + request.resource.data.groupId &&
+        isGroupMember(request.resource.data.groupId) &&
+        request.resource.data.role == get(/databases/$(database)/documents/groups/$(request.resource.data.groupId)/members/$(request.auth.uid)).data.role;
+
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        resource.data.userId == request.auth.uid &&
+        isValidUserMembership(request.resource.data) &&
+        uidNotModified('userId') &&
+        areImmutableFieldsUnchanged(['userId', 'groupId', 'role', 'joinedAt']) &&
+        isGroupMember(resource.data.groupId);
+
+      allow delete: if isAuthenticated() &&
+        resource != null &&
+        resource.data.userId == request.auth.uid;
+    }
+
+    // Owner-private personal foil/board quiver setups
+    match /gearSetups/{gearId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isAuthenticated() &&
+        uidUnchanged('ownerId') &&
+        isValidGearSetup(request.resource.data);
+
+      allow update: if isAuthenticated() &&
+        resource != null &&
+        resource.data.ownerId == request.auth.uid &&
+        uidNotModified('ownerId') &&
+        areImmutableFieldsUnchanged(['ownerId', 'createdAt']) &&
+        isValidGearSetup(request.resource.data);
+
+      allow delete: if isAuthenticated() &&
+        resource != null &&
+        resource.data.ownerId == request.auth.uid;
+    }
+
+    // Default deny for all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

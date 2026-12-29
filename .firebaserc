@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "balmy-treat-stpdm",
+    "production": "balmy-treat-stpdm"
+  }
+}

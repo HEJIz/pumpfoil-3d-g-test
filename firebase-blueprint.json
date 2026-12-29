@@ -1,0 +1,429 @@
+{
+  "entities": {
+    "PumpfoilGroup": {
+      "title": "Pumpfoil Group",
+      "description": "A private local pumpfoil crew/group that shares sessions and leaderboards.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Group display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "homeSpot": {
+          "type": "string",
+          "description": "Default local spot name",
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "description": "Short group description or notes",
+          "maxLength": 300
+        },
+        "inviteCode": {
+          "type": "string",
+          "description": "Active secret invite code for joining this group",
+          "minLength": 10,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the group creator/owner",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 last update timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "required": ["name", "homeSpot", "description", "inviteCode", "ownerId", "createdAt", "updatedAt"]
+    },
+    "GroupMember": {
+      "title": "Group Member",
+      "description": "Authoritative membership record for a rider within a local group.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "description": "Parent group document ID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "description": "Member Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public rider handle/nickname inside the group (no email PII)",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "boardOutlineColor": {
+          "type": "string",
+          "description": "Optional rider theme color 1 (#RRGGBB) used for foilboard outline",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "boardCenterColor": {
+          "type": "string",
+          "description": "Optional rider theme color 2 (#RRGGBB) used for foilboard centerline",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "role": {
+          "type": "string",
+          "description": "Member role within the group",
+          "enum": ["owner", "member"]
+        },
+        "inviteCode": {
+          "type": "string",
+          "description": "Invite code used when joining as a member (empty string for group owner)",
+          "maxLength": 24
+        },
+        "joinedAt": {
+          "type": "string",
+          "description": "ISO 8601 timestamp when member joined",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 timestamp of last profile update",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "required": ["groupId", "userId", "displayName", "role", "inviteCode", "joinedAt", "updatedAt"]
+    },
+    "GroupInvite": {
+      "title": "Group Invite",
+      "description": "Lookup document keyed by high-entropy invite code enabling private group joins without listing groups.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "description": "Target group ID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "groupName": {
+          "type": "string",
+          "description": "Group name preview shown before joining",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "homeSpot": {
+          "type": "string",
+          "description": "Group home spot preview",
+          "maxLength": 80
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Group owner UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "required": ["groupId", "groupName", "homeSpot", "ownerId", "createdAt"]
+    },
+    "UserMembership": {
+      "title": "User Membership Index",
+      "description": "Owner-private lookup index of groups a user belongs to (doc ID: {userId}_{groupId}).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Member Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "groupId": {
+          "type": "string",
+          "description": "Group ID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "groupName": {
+          "type": "string",
+          "description": "Cached group name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "homeSpot": {
+          "type": "string",
+          "description": "Cached group home spot",
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "description": "Role matching /groups/{groupId}/members/{userId}",
+          "enum": ["owner", "member"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "description": "ISO 8601 join timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "required": ["userId", "groupId", "groupName", "homeSpot", "role", "joinedAt"]
+    },
+    "PumpfoilSession": {
+      "title": "Pumpfoil Session",
+      "description": "An uploaded and parsed pumpfoil GPX session shared within a local group.",
+      "type": "object",
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "description": "Parent group ID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Uploader Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "riderName": {
+          "type": "string",
+          "description": "Rider display name",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "title": {
+          "type": "string",
+          "description": "Session title",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "startedAt": {
+          "type": "string",
+          "description": "Session start ISO timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original GPX filename",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "device": {
+          "type": "string",
+          "description": "GPS device name",
+          "maxLength": 160
+        },
+        "spot": {
+          "type": "string",
+          "description": "Local spot name",
+          "maxLength": 80
+        },
+        "startType": {
+          "type": "string",
+          "description": "Launch method",
+          "enum": ["dock", "beach", "flat", "wake", "other"]
+        },
+        "gearSetupId": {
+          "type": "string",
+          "description": "Optional gear setup identifier",
+          "maxLength": 128
+        },
+        "frontWing": {
+          "type": "string",
+          "description": "Front wing model/size",
+          "maxLength": 80
+        },
+        "stabilizer": {
+          "type": "string",
+          "description": "Stabilizer model/size",
+          "maxLength": 80
+        },
+        "mast": {
+          "type": "string",
+          "description": "Mast length/model",
+          "maxLength": 80
+        },
+        "board": {
+          "type": "string",
+          "description": "Board model/size",
+          "maxLength": 80
+        },
+        "conditions": {
+          "type": "string",
+          "description": "Water/wind/tide conditions",
+          "maxLength": 160
+        },
+        "notes": {
+          "type": "string",
+          "description": "Rider session notes",
+          "maxLength": 500
+        },
+        "summary": {
+          "type": "object",
+          "description": "Aggregated session telemetry summary"
+        },
+        "runs": {
+          "type": "array",
+          "description": "Detected flight and attempt segments (max 60)",
+          "maxItems": 60
+        },
+        "track": {
+          "type": "array",
+          "description": "Downsampled 3D replay track points (max 850)",
+          "maxItems": 850
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 update timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "groupId",
+        "ownerId",
+        "riderName",
+        "title",
+        "startedAt",
+        "fileName",
+        "device",
+        "spot",
+        "startType",
+        "gearSetupId",
+        "frontWing",
+        "stabilizer",
+        "mast",
+        "board",
+        "conditions",
+        "notes",
+        "summary",
+        "runs",
+        "track",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GearSetup": {
+      "title": "Personal Gear Setup (Quiver)",
+      "description": "A rider's saved foil/board setup in their personal quiver, reusable across local groups.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID (immutable)",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Setup display name (e.g. AXIS ART PRO 1401)",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "frontWing": {
+          "type": "string",
+          "description": "Front wing model/size",
+          "maxLength": 80
+        },
+        "stabilizer": {
+          "type": "string",
+          "description": "Stabilizer model/size",
+          "maxLength": 80
+        },
+        "mast": {
+          "type": "string",
+          "description": "Mast length/model",
+          "maxLength": 80
+        },
+        "board": {
+          "type": "string",
+          "description": "Board model/size",
+          "maxLength": 80
+        },
+        "notes": {
+          "type": "string",
+          "description": "Fuselage, shim, or tuning notes",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp (immutable)",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 last update timestamp",
+          "minLength": 1,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "frontWing",
+        "stabilizer",
+        "mast",
+        "board",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/groups/{groupId}": {
+      "schema": "PumpfoilGroup",
+      "description": "Local pumpfoil groups accessible only to members"
+    },
+    "/groups/{groupId}/members/{userId}": {
+      "schema": "GroupMember",
+      "description": "Authoritative group membership roster"
+    },
+    "/groups/{groupId}/sessions/{sessionId}": {
+      "schema": "PumpfoilSession",
+      "description": "Shared GPX pumpfoil sessions belonging to a group"
+    },
+    "/invites/{inviteCode}": {
+      "schema": "GroupInvite",
+      "description": "Direct-get-only invite code lookup table (no listing)"
+    },
+    "/userMemberships/{membershipId}": {
+      "schema": "UserMembership",
+      "description": "User-private index of joined groups"
+    },
+    "/gearSetups/{gearId}": {
+      "schema": "GearSetup",
+      "description": "Owner-private personal foil/board quiver setups"
+    }
+  }
+}
