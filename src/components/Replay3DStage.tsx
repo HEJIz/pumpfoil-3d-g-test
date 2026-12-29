@@ -741,16 +741,49 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
 
   const pointHeadings = useMemo(() => {
     const n = smoothedCoords.length;
-    const HOLD_SPEED_MS = 1.2;
+    if (n === 0) return [];
+    const HOLD_REPORTED_SPEED_MS = 2.0;
+    const HOLD_GPS_SPEED_MS = 1.4;
+
+    // Precompute actual coordinate speed between consecutive smoothed points
+    const stepGpsSpeed = new Array<number>(n).fill(0);
+    for (let i = 1; i < n; i++) {
+      const a = smoothedCoords[i - 1];
+      const b = smoothedCoords[i];
+      const dt = Math.max(0.1, (runPoints[i]?.t ?? 0) - (runPoints[i - 1]?.t ?? 0));
+      const dLatM = (b.lat - a.lat) * 111320;
+      const dLngM = (b.lng - a.lng) * 111320 * Math.cos((a.lat * Math.PI) / 180);
+      stepGpsSpeed[i] = Math.hypot(dLatM, dLngM) / dt;
+    }
+    if (n > 1) stepGpsSpeed[0] = stepGpsSpeed[1];
+
+    // Walk backward from the end to find the start of the final stopped/touchdown tail
+    // (where either GPS displacement speed stops or reported GPX speed drops below threshold).
+    let lastValidFlightIdx = n - 1;
+    while (
+      lastValidFlightIdx > 0 &&
+      (stepGpsSpeed[lastValidFlightIdx] < HOLD_GPS_SPEED_MS ||
+        (runPoints[lastValidFlightIdx]?.s ?? 0) < HOLD_REPORTED_SPEED_MS)
+    ) {
+      lastValidFlightIdx--;
+    }
+
+    const isLowSpeed = (i: number) =>
+      i > lastValidFlightIdx ||
+      stepGpsSpeed[i] < HOLD_GPS_SPEED_MS ||
+      (runPoints[i]?.s ?? 0) < HOLD_REPORTED_SPEED_MS;
+
     const rawBearings: number[] = [];
     for (let i = 0; i < n; i++) {
-      const speedMs = runPoints[i]?.s ?? 0;
-      if (i > 0 && speedMs < HOLD_SPEED_MS) {
+      if (i > 0 && isLowSpeed(i)) {
         rawBearings.push(rawBearings[i - 1]);
         continue;
       }
-      const a = smoothedCoords[Math.max(0, i - 2)];
-      const b = smoothedCoords[Math.min(n - 1, i + 2)];
+      const loIdx = Math.max(0, i - 2);
+      // Do not look ahead into the touchdown/rebound tail
+      const hiIdx = Math.min(lastValidFlightIdx, i + 2);
+      const a = smoothedCoords[loIdx];
+      const b = smoothedCoords[Math.max(loIdx, hiIdx)];
       const distSq = (b.lat - a.lat) ** 2 + (b.lng - a.lng) ** 2;
       if (distSq < 1e-12) {
         rawBearings.push(rawBearings[i - 1] ?? 0);
@@ -758,19 +791,23 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
         rawBearings.push(computeBearingDeg(a.lat, a.lng, b.lat, b.lng));
       }
     }
+
     // 2-pass circular smoothing removes noisy 1Hz GPS bearing jitter
+    // while strictly holding headings across low-speed & touchdown-tail points
     let smoothed = rawBearings;
     for (let pass = 0; pass < 2; pass++) {
       if (smoothed.length < 3) break;
       const next = smoothed.slice();
       for (let i = 1; i < smoothed.length - 1; i++) {
-        if ((runPoints[i]?.s ?? 0) < HOLD_SPEED_MS) {
+        if (isLowSpeed(i)) {
           next[i] = next[i - 1];
           continue;
         }
-        const r0 = (smoothed[i - 1] * Math.PI) / 180;
+        const prevIdx = i - 1;
+        const nextIdx = Math.min(lastValidFlightIdx, i + 1);
+        const r0 = (smoothed[prevIdx] * Math.PI) / 180;
         const r1 = (smoothed[i] * Math.PI) / 180;
-        const r2 = (smoothed[i + 1] * Math.PI) / 180;
+        const r2 = (smoothed[nextIdx] * Math.PI) / 180;
         const sinSum = Math.sin(r0) * 0.25 + Math.sin(r1) * 0.5 + Math.sin(r2) * 0.25;
         const cosSum = Math.cos(r0) * 0.25 + Math.cos(r1) * 0.5 + Math.cos(r2) * 0.25;
         if (sinSum * sinSum + cosSum * cosSum > 1e-6) {
