@@ -187,8 +187,26 @@ function detectRuns(raw: RawPoint[]): { runs: DetectedRun[]; pointRunIdx: number
     merged.push({ ...seg });
   }
 
-  // Cap at 60 segments to stay strictly within schema bounds
-  const bounded = merged.slice(0, 60);
+  // Cap at 60 segments to stay strictly within schema bounds, prioritizing the longest-duration runs
+  const MAX_RUNS = 60;
+  const bounded =
+    merged.length > MAX_RUNS
+      ? merged
+          .map((seg, origOrder) => ({
+            seg,
+            origOrder,
+            dur: raw[seg.endIdx].t - raw[seg.startIdx].t,
+            dist: raw[seg.endIdx].d - raw[seg.startIdx].d,
+          }))
+          .sort((a, b) => {
+            if (b.dur !== a.dur) return b.dur - a.dur;
+            if (b.dist !== a.dist) return b.dist - a.dist;
+            return a.origOrder - b.origOrder;
+          })
+          .slice(0, MAX_RUNS)
+          .sort((a, b) => a.origOrder - b.origOrder)
+          .map((item) => item.seg)
+      : merged;
   const runs: DetectedRun[] = [];
 
   bounded.forEach((seg, idx) => {
