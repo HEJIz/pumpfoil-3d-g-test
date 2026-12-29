@@ -585,45 +585,92 @@ export async function saveSessionToGroup(
   const clampNum = (v: number, min: number, max: number) =>
     Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : min;
 
-  const boundedRuns = sourceSession.runs.slice(0, 60).map((r, idx) => ({
-    index: Math.round(clampNum(r.index || idx + 1, 1, 60)),
-    isFlight: Boolean(r.isFlight),
-    startTimeIso: clampStr(r.startTimeIso || sourceSession.startedAt || now, 40),
-    startElapsedSec: clampNum(r.startElapsedSec, 0, 604800),
-    endElapsedSec: clampNum(r.endElapsedSec, 0, 604800),
-    durationSec: clampNum(r.durationSec, 0, 604800),
-    distanceM: clampNum(r.distanceM, 0, 1000000),
-    maxSpeedMs: clampNum(r.maxSpeedMs, 0, 200),
-    avgSpeedMs: clampNum(r.avgSpeedMs, 0, 200),
-    minFlightSpeedMs: clampNum(r.minFlightSpeedMs, 0, 200),
-    avgCadenceSpm: clampNum(r.avgCadenceSpm, 0, 500),
-    maxCadenceSpm: Math.round(clampNum(r.maxCadenceSpm, 0, 500)),
-    avgPowerW: Math.round(clampNum(r.avgPowerW, 0, 10000)),
-    maxPowerW: Math.round(clampNum(r.maxPowerW, 0, 10000)),
-    avgHrBpm: Math.round(clampNum(r.avgHrBpm, 0, 300)),
-    maxHrBpm: Math.round(clampNum(r.maxHrBpm, 0, 300)),
-    hrDriftBpm: clampNum(r.hrDriftBpm, -300, 300),
-    glideMetersPerPump: clampNum(r.glideMetersPerPump, 0, 200),
-    startLat: clampNum(r.startLat, -90, 90),
-    startLng: clampNum(r.startLng, -180, 180),
-    endLat: clampNum(r.endLat, -90, 90),
-    endLng: clampNum(r.endLng, -180, 180),
-    peakSpeedLat: clampNum(r.peakSpeedLat, -90, 90),
-    peakSpeedLng: clampNum(r.peakSpeedLng, -180, 180),
+  const MAX_SAVED_RUNS = 60;
+  const rawTrack = sourceSession.track.slice(0, 4500);
+  const trackPointCountByRun = new Map<number, number>();
+  for (const pt of rawTrack) {
+    const rIdx = Number.isFinite(pt.r) ? Math.round(pt.r) : 0;
+    if (rIdx > 0) {
+      trackPointCountByRun.set(rIdx, (trackPointCountByRun.get(rIdx) ?? 0) + 1);
+    }
+  }
+
+  const indexedRuns = sourceSession.runs.map((run, idx) => ({
+    run,
+    origOrder: idx,
+    oldIndex: Number.isFinite(run.index) && run.index > 0 ? Math.round(run.index) : idx + 1,
   }));
 
-  const boundedTrack = sourceSession.track.slice(0, 4500).map((p) => ({
-    t: clampNum(p.t, 0, 604800),
-    lat: clampNum(p.lat, -90, 90),
-    lng: clampNum(p.lng, -180, 180),
-    d: clampNum(p.d, 0, 1000000),
-    s: clampNum(p.s, 0, 200),
-    c: Math.round(clampNum(p.c, 0, 500)),
-    p: Math.round(clampNum(p.p, 0, 10000)),
-    h: Math.round(clampNum(p.h, 0, 300)),
-    e: clampNum(p.e, -500, 10000),
-    r: Math.round(clampNum(p.r, 0, 60)),
-  }));
+  const prioritizedRuns =
+    indexedRuns.length > MAX_SAVED_RUNS
+      ? [...indexedRuns]
+          .sort((a, b) => {
+            const aHasTrack = (trackPointCountByRun.get(a.oldIndex) ?? 0) >= 2 ? 1 : 0;
+            const bHasTrack = (trackPointCountByRun.get(b.oldIndex) ?? 0) >= 2 ? 1 : 0;
+            if (bHasTrack !== aHasTrack) return bHasTrack - aHasTrack;
+            if (b.run.durationSec !== a.run.durationSec) {
+              return b.run.durationSec - a.run.durationSec;
+            }
+            if (a.run.isFlight !== b.run.isFlight) {
+              return Number(b.run.isFlight) - Number(a.run.isFlight);
+            }
+            if (b.run.distanceM !== a.run.distanceM) {
+              return b.run.distanceM - a.run.distanceM;
+            }
+            return a.origOrder - b.origOrder;
+          })
+          .slice(0, MAX_SAVED_RUNS)
+          .sort((a, b) => a.origOrder - b.origOrder)
+      : indexedRuns;
+
+  const runIndexMap = new Map<number, number>();
+  const boundedRuns = prioritizedRuns.map(({ run: r, oldIndex }, idx) => {
+    const newIndex = idx + 1;
+    runIndexMap.set(oldIndex, newIndex);
+    return {
+      index: newIndex,
+      isFlight: Boolean(r.isFlight),
+      startTimeIso: clampStr(r.startTimeIso || sourceSession.startedAt || now, 40),
+      startElapsedSec: clampNum(r.startElapsedSec, 0, 604800),
+      endElapsedSec: clampNum(r.endElapsedSec, 0, 604800),
+      durationSec: clampNum(r.durationSec, 0, 604800),
+      distanceM: clampNum(r.distanceM, 0, 1000000),
+      maxSpeedMs: clampNum(r.maxSpeedMs, 0, 200),
+      avgSpeedMs: clampNum(r.avgSpeedMs, 0, 200),
+      minFlightSpeedMs: clampNum(r.minFlightSpeedMs, 0, 200),
+      avgCadenceSpm: clampNum(r.avgCadenceSpm, 0, 500),
+      maxCadenceSpm: Math.round(clampNum(r.maxCadenceSpm, 0, 500)),
+      avgPowerW: Math.round(clampNum(r.avgPowerW, 0, 10000)),
+      maxPowerW: Math.round(clampNum(r.maxPowerW, 0, 10000)),
+      avgHrBpm: Math.round(clampNum(r.avgHrBpm, 0, 300)),
+      maxHrBpm: Math.round(clampNum(r.maxHrBpm, 0, 300)),
+      hrDriftBpm: clampNum(r.hrDriftBpm, -300, 300),
+      glideMetersPerPump: clampNum(r.glideMetersPerPump, 0, 200),
+      startLat: clampNum(r.startLat, -90, 90),
+      startLng: clampNum(r.startLng, -180, 180),
+      endLat: clampNum(r.endLat, -90, 90),
+      endLng: clampNum(r.endLng, -180, 180),
+      peakSpeedLat: clampNum(r.peakSpeedLat, -90, 90),
+      peakSpeedLng: clampNum(r.peakSpeedLng, -180, 180),
+    };
+  });
+
+  const boundedTrack = rawTrack.map((p) => {
+    const oldRunIdx = Number.isFinite(p.r) ? Math.round(p.r) : 0;
+    const mappedRunIdx = oldRunIdx > 0 ? (runIndexMap.get(oldRunIdx) ?? 0) : 0;
+    return {
+      t: clampNum(p.t, 0, 604800),
+      lat: clampNum(p.lat, -90, 90),
+      lng: clampNum(p.lng, -180, 180),
+      d: clampNum(p.d, 0, 1000000),
+      s: clampNum(p.s, 0, 200),
+      c: Math.round(clampNum(p.c, 0, 500)),
+      p: Math.round(clampNum(p.p, 0, 10000)),
+      h: Math.round(clampNum(p.h, 0, 300)),
+      e: clampNum(p.e, -500, 10000),
+      r: Math.round(clampNum(mappedRunIdx, 0, MAX_SAVED_RUNS)),
+    };
+  });
 
   const s = sourceSession.summary;
   const boundedSummary = {
@@ -677,10 +724,17 @@ export async function saveSessionToGroup(
     handleFirestoreError(err, OperationType.CREATE, `groups/${groupId}/sessions/${sessionRef.id}`);
   }
 
+  const runTrimWarning =
+    indexedRuns.length > MAX_SAVED_RUNS
+      ? `ラン数が保存上限（${MAX_SAVED_RUNS}本）を超えたため、最長ランを含む上位${MAX_SAVED_RUNS}本を優先して保存しました（全${indexedRuns.length}本）。`
+      : undefined;
+  const truncationWarning = sourceSession.truncationWarning || runTrimWarning;
+
   return {
     ...payload,
     id: sessionRef.id,
     isLocalPreview: false,
+    ...(truncationWarning ? { truncationWarning } : {}),
   };
 }
 

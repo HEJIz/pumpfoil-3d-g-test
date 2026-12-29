@@ -538,10 +538,24 @@ export default function App() {
       setSaveModalError(null);
       try {
         if (saveModalMode === 'create') {
+          const prevSelectedStart =
+            selectedRunIndex != null
+              ? saveModalSession.runs.find((r) => r.index === selectedRunIndex)?.startElapsedSec
+              : undefined;
           const saved = await saveSessionToGroup(activeGroupId, user.uid, saveModalSession, meta);
+          const remappedRun =
+            prevSelectedStart != null
+              ? saved.runs.find((r) => Math.abs(r.startElapsedSec - prevSelectedStart) < 0.05)
+              : undefined;
           setSession(saved);
+          setSelectedRunIndex(remappedRun ? remappedRun.index : null);
           setSaveModalOpen(false);
-          setBanner({ type: 'success', text: UI_TEXT[lang].okSavedToGroup(saved.title) });
+          setBanner({
+            type: 'success',
+            text: saved.truncationWarning
+              ? `${UI_TEXT[lang].okSavedToGroup(saved.title)}（${saved.truncationWarning}）`
+              : UI_TEXT[lang].okSavedToGroup(saved.title),
+          });
         } else {
           await updateSessionMeta(activeGroupId, saveModalSession.id, meta);
           setSession((prev) =>
@@ -558,7 +572,7 @@ export default function App() {
         setSavingSession(false);
       }
     },
-    [activeGroupId, lang, saveModalMode, saveModalSession, user],
+    [activeGroupId, lang, saveModalMode, saveModalSession, selectedRunIndex, user],
   );
 
   const handleCreateGroup = useCallback(
