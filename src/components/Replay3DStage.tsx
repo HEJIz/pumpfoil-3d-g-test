@@ -624,8 +624,9 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
 
   const runDurationSec = useMemo(() => {
     if (runPoints.length < 2) return 1;
-    return Math.max(0.5, runPoints[runPoints.length - 1].t - runPoints[0].t);
-  }, [runPoints]);
+    const rawDuration = runPoints[runPoints.length - 1].t - runPoints[0].t;
+    return Math.max(0.5, activeRun ? rawDuration - 0.5 : rawDuration);
+  }, [runPoints, activeRun]);
 
   const smoothedCoords = useMemo(() => smoothTrackCoords(runPoints, 2), [runPoints]);
 
