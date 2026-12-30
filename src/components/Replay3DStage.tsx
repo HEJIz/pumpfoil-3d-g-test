@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  ArrowUpDown,
   BarChart3,
   Camera,
   Check,
@@ -149,7 +150,14 @@ function wgs84MetersPerDeg(latDeg: number): { mPerDegLat: number; mPerDegLng: nu
   return { mPerDegLat, mPerDegLng };
 }
 
+type FixedHeightPreset = 'low' | 'mid' | 'high';
+const FIXED_HEIGHT_ORDER: FixedHeightPreset[] = ['low', 'mid', 'high'];
 const FIXED_EYE_HEIGHT_M = 4.0;
+const FIXED_EYE_HEIGHT_PRESET_M: Record<FixedHeightPreset, number> = {
+  low: FIXED_EYE_HEIGHT_M,
+  mid: 12.0,
+  high: 28.0,
+};
 const FIXED_TARGET_HEIGHT_M = 2.0;
 
 function readCameraEyeFromMap(
@@ -520,6 +528,8 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   }, [hasFinished]);
   const [isChartScrubbing, setIsChartScrubbing] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
+  const [fixedHeightPreset, setFixedHeightPreset] = useState<FixedHeightPreset>('low');
+  const fixedHeightPresetRef = useRef<FixedHeightPreset>('low');
   const [isPlaying, setIsPlaying] = useState(true);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [soundEnabled, setSoundEnabled] = useState(false);
@@ -1573,7 +1583,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
     return {
       lat: startSample.lat + northOff / mPerDegLat,
       lng: startSample.lng + eastOff / mPerDegLng,
-      altitude: baseElevationRef.current + FIXED_EYE_HEIGHT_M,
+      altitude: baseElevationRef.current + FIXED_EYE_HEIGHT_PRESET_M[fixedHeightPresetRef.current],
     };
   }, []);
 
@@ -2898,9 +2908,28 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   };
 
   const handleResetFixedCamera = () => {
+    fixedHeightPresetRef.current = 'low';
+    setFixedHeightPreset('low');
     fixedEyeRef.current = getDefaultFixedEye();
     fixedEyeEditedRef.current = false;
     setHasCustomFixedEye(false);
+    snapCameraRef.current = true;
+    forceRenderFrameRef.current = true;
+  };
+
+  const handleCycleFixedHeight = () => {
+    commitPausedFixedEyeIfEdited();
+    const curIdx = FIXED_HEIGHT_ORDER.indexOf(fixedHeightPresetRef.current);
+    const next = FIXED_HEIGHT_ORDER[(curIdx + 1) % FIXED_HEIGHT_ORDER.length];
+    fixedHeightPresetRef.current = next;
+    setFixedHeightPreset(next);
+    const currentEye = fixedEyeRef.current ?? getDefaultFixedEye();
+    fixedEyeRef.current = {
+      lat: currentEye.lat,
+      lng: currentEye.lng,
+      altitude: baseElevationRef.current + FIXED_EYE_HEIGHT_PRESET_M[next],
+    };
+    fixedEyeEditedRef.current = false;
     snapCameraRef.current = true;
     forceRenderFrameRef.current = true;
   };
@@ -2938,7 +2967,13 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
             openMenu === 'run' || openMenu === 'camera' ? 'z-40' : 'z-20'
           }`}
         >
-          <div className="mx-auto grid max-w-4xl grid-cols-[1fr_1fr_auto] gap-2">
+          <div
+            className={`mx-auto grid max-w-4xl gap-2 ${
+              cameraMode === 'fixed' && !is2DFallback
+                ? 'grid-cols-[1fr_1fr_auto_auto]'
+                : 'grid-cols-[1fr_1fr_auto]'
+            }`}
+          >
             {/* Run Selector Dropdown */}
             <div className="relative">
               <button
@@ -3124,6 +3159,43 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
                 </div>
               )}
             </div>
+
+            {cameraMode === 'fixed' && !is2DFallback && (
+              <button
+                type="button"
+                onClick={handleCycleFixedHeight}
+                aria-label={
+                  lang === 'ja'
+                    ? `固定視点のカメラ高度を切替（現在: ${fixedHeightPreset === 'low' ? '低' : fixedHeightPreset === 'mid' ? '中' : '高'}）`
+                    : `Cycle fixed camera altitude (current: ${fixedHeightPreset === 'low' ? 'Low' : fixedHeightPreset === 'mid' ? 'Mid' : 'High'})`
+                }
+                title={
+                  lang === 'ja'
+                    ? `カメラ高度を切替（低 4m / 中 12m / 高 28m）`
+                    : `Cycle camera altitude (Low 4m / Mid 12m / High 28m)`
+                }
+                className={`flex h-10 shrink-0 items-center justify-center gap-1 rounded-2xl border px-2.5 text-xs font-bold transition active:scale-[0.98] sm:px-3 sm:text-sm ${
+                  fixedHeightPreset === 'low'
+                    ? 'border-slate-700/80 bg-slate-900/80 text-slate-200 hover:border-slate-500/80 hover:bg-slate-800/85'
+                    : 'border-cyan-400/70 bg-cyan-500/20 text-cyan-200 shadow-sm shadow-cyan-500/20 hover:bg-cyan-500/25'
+                }`}
+              >
+                <ArrowUpDown className="h-3.5 w-3.5 shrink-0" />
+                <span className="whitespace-nowrap">
+                  {fixedHeightPreset === 'low'
+                    ? lang === 'ja'
+                      ? '低'
+                      : 'Low'
+                    : fixedHeightPreset === 'mid'
+                      ? lang === 'ja'
+                        ? '中'
+                        : 'Mid'
+                      : lang === 'ja'
+                        ? '高'
+                        : 'High'}
+                </span>
+              </button>
+            )}
 
             {/* Telemetry / Stats Overlay Toggle Button */}
             <button
