@@ -1546,6 +1546,16 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   const fixedEyeRef = useRef<FixedCameraEye | null>(null);
   const fixedEyeEditedRef = useRef(false);
   const lastFixedHeadingRef = useRef(pointHeadings[0] ?? 0);
+  const lastAppliedHeadingRef = useRef(pointHeadings[0] ?? 0);
+  const finishOverviewAnimRef = useRef<{
+    startMs: number;
+    fromLat: number;
+    fromLng: number;
+    fromAlt: number;
+    fromHeading: number;
+    fromTilt: number;
+    fromRange: number;
+  } | null>(null);
   const snapCameraRef = useRef(true);
   const orbitOffsetRef = useRef(0);
   const ripplesRef = useRef<PumpRipple[]>([]);
@@ -1749,6 +1759,8 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
     smoothCameraHeadingRef.current = initHead;
     smoothOverviewHeadingRef.current = initHead;
     lastFixedHeadingRef.current = initHead;
+    lastAppliedHeadingRef.current = initHead;
+    finishOverviewAnimRef.current = null;
     const startSample = sampleAtRef.current(0);
     smoothCamLatRef.current = startSample.lat;
     smoothCamLngRef.current = startSample.lng;
@@ -2191,6 +2203,17 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
           lastPumpStrokeRef.current = totalEstimatedPumps;
           pumpCountRef.current = totalEstimatedPumps;
           lastPumpFlashAtRef.current = 0;
+          if (!is2DFallbackRef.current) {
+            finishOverviewAnimRef.current = {
+              startMs: nowMs,
+              fromLat: smoothCamLatRef.current,
+              fromLng: smoothCamLngRef.current,
+              fromAlt: smoothCamAltRef.current,
+              fromHeading: lastAppliedHeadingRef.current,
+              fromTilt: smoothCamTiltRef.current,
+              fromRange: smoothCamRangeRef.current,
+            };
+          }
           forceRenderFrameRef.current = true;
           forceHudSync = true;
         } else {
@@ -2202,6 +2225,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       const shouldUpdate3D =
         effectivePlaying ||
         forced ||
+        finishOverviewAnimRef.current !== null ||
         ripplesRef.current.length > 0 ||
         (!holdPlaybackRef.current && cameraModeRef.current === 'orbit');
 
@@ -2559,9 +2583,89 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
           }
 
           // Mellow exponential gimbal camera across all modes; pauses cleanly for touch inspection
+          const finAnim = finishOverviewAnimRef.current;
           const userAdjustingFixed =
             cameraModeRef.current === 'fixed' && !effectivePlaying && fixedEyeEditedRef.current;
-          if (
+          if (finAnim && !userAdjustingFixed) {
+            // Compute overview target using 'normal' (mid) zoom factor
+            const rect = containerRef.current?.getBoundingClientRect();
+            const viewH = rect && rect.height > 0 ? rect.height : 600;
+            const aspect = rect && rect.height > 0 ? rect.width / rect.height : 0.9;
+
+            const topRect = topHudOverlayRef.current?.getBoundingClientRect();
+            const rawTopSafePx =
+              rect && topRect && topRect.height > 0
+                ? Math.max(24, topRect.bottom - rect.top + 12)
+                : 72;
+
+            const telRect = telemetryOverlayRef.current?.getBoundingClientRect();
+            const rawBottomSafePx =
+              rect && telRect && telRect.height > 0
+                ? Math.max(36, rect.bottom - telRect.top + 20)
+                : 36;
+
+            const topSafePx = Math.min(rawTopSafePx, viewH * 0.28);
+            const bottomSafePx = Math.min(rawBottomSafePx, viewH * 0.62);
+            let vTop = 1 - (2 * topSafePx) / viewH;
+            let vBot = -1 + (2 * bottomSafePx) / viewH;
+            if (vTop - vBot < 0.28) {
+              const mid = Math.min(0.72, Math.max(-0.5, (vTop + vBot) / 2));
+              vTop = Math.min(0.92, mid + 0.14);
+              vBot = Math.max(-0.92, mid - 0.14);
+            }
+
+            const tiltDeg = 44;
+            const tiltRad = (tiltDeg * Math.PI) / 180;
+            const cosT = Math.cos(tiltRad);
+            const sinT = Math.sin(tiltRad);
+            const tanHalfV = Math.tan((17.5 * Math.PI) / 180);
+            const groundKAtV = (v: number) =>
+              (v * tanHalfV) / Math.max(0.18, cosT - v * tanHalfV * sinT);
+
+            const kTop = groundKAtV(vTop);
+            const kBot = groundKAtV(vBot);
+            const kSpan = Math.max(0.16, kTop - kBot);
+            const kMid = (kTop + kBot) / 2;
+            const horizScaleAtBot = cosT / Math.max(0.18, cosT - vBot * tanHalfV * sinT);
+
+            const b = runBoundsRef.current;
+            const rangeH =
+              ((b.spanEastM / 2) / (tanHalfV * Math.max(0.45, aspect) * horizScaleAtBot)) * 1.26;
+            const rangeV = (b.spanNorthM / kSpan) * 1.38;
+            const fitRange = Math.max(95, Math.ceil(Math.max(rangeH, rangeV)));
+            const targetRange = fitRange * CAMERA_ZOOM_FACTOR.normal;
+            const targetHeading = 0;
+            const targetLat = b.centerLat - (kMid * targetRange) / 111320;
+            const targetLng = b.centerLng;
+            const targetAlt = baseElevationRef.current + 1.5;
+            const targetTilt = tiltDeg;
+
+            const tRaw = Math.min(1, Math.max(0, (nowMs - finAnim.startMs) / 1000));
+            const ease =
+              tRaw < 0.5 ? 4 * tRaw * tRaw * tRaw : 1 - Math.pow(-2 * tRaw + 2, 3) / 2;
+
+            smoothCamLatRef.current = finAnim.fromLat + (targetLat - finAnim.fromLat) * ease;
+            smoothCamLngRef.current = finAnim.fromLng + (targetLng - finAnim.fromLng) * ease;
+            smoothCamAltRef.current = finAnim.fromAlt + (targetAlt - finAnim.fromAlt) * ease;
+            smoothCamTiltRef.current = finAnim.fromTilt + (targetTilt - finAnim.fromTilt) * ease;
+            smoothCamRangeRef.current =
+              finAnim.fromRange + (targetRange - finAnim.fromRange) * ease;
+            const curHeading = lerpAngleDeg(finAnim.fromHeading, targetHeading, ease);
+            lastAppliedHeadingRef.current = curHeading;
+
+            mapEl.center = {
+              lat: smoothCamLatRef.current,
+              lng: smoothCamLngRef.current,
+              altitude: smoothCamAltRef.current,
+            };
+            mapEl.heading = curHeading;
+            mapEl.tilt = smoothCamTiltRef.current;
+            mapEl.range = smoothCamRangeRef.current;
+
+            if (tRaw >= 1) {
+              finishOverviewAnimRef.current = null;
+            }
+          } else if (
             !userAdjustingFixed &&
             (effectivePlaying || forced || (!holdPlaybackRef.current && cameraModeRef.current === 'orbit'))
           ) {
@@ -2595,6 +2699,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
                 lastFixedHeadingRef.current,
               );
               lastFixedHeadingRef.current = aim.heading;
+              lastAppliedHeadingRef.current = aim.heading;
               smoothCamTiltRef.current = aim.tilt;
               smoothCamRangeRef.current = aim.range;
 
@@ -2702,6 +2807,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
                 smoothCamRangeRef.current += (targetRange - smoothCamRangeRef.current) * optAlpha;
               }
 
+              lastAppliedHeadingRef.current = targetHeading;
               mapEl.center = {
                 lat: smoothCamLatRef.current,
                 lng: smoothCamLngRef.current,
@@ -2780,6 +2886,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
     }
     if (!isPlayingRef.current && relSecRef.current >= runDurationSec - 0.05) {
       // Restart cleanly from 0:00 when pressing Play after run finished
+      finishOverviewAnimRef.current = null;
       relSecRef.current = 0;
       pumpPhaseRef.current = 0;
       lastPumpStrokeRef.current = 0;
@@ -2798,10 +2905,12 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       setIsPlaying(true);
       return;
     }
+    finishOverviewAnimRef.current = null;
     setIsPlaying((p) => !p);
   };
 
   const handleScrub = (nextSec: number) => {
+    finishOverviewAnimRef.current = null;
     commitPausedFixedEyeIfEdited();
     const clamped = Math.max(0, Math.min(runDurationSec, nextSec));
     relSecRef.current = clamped;
@@ -2888,6 +2997,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   };
 
   const handleReset = () => {
+    finishOverviewAnimRef.current = null;
     commitPausedFixedEyeIfEdited();
     relSecRef.current = 0;
     pumpPhaseRef.current = 0;
@@ -2908,6 +3018,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   };
 
   const handleResetFixedCamera = () => {
+    finishOverviewAnimRef.current = null;
     fixedHeightPresetRef.current = 'low';
     setFixedHeightPreset('low');
     fixedEyeRef.current = getDefaultFixedEye();
@@ -2918,6 +3029,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   };
 
   const handleCycleFixedHeight = () => {
+    finishOverviewAnimRef.current = null;
     commitPausedFixedEyeIfEdited();
     const curIdx = FIXED_HEIGHT_ORDER.indexOf(fixedHeightPresetRef.current);
     const next = FIXED_HEIGHT_ORDER[(curIdx + 1) % FIXED_HEIGHT_ORDER.length];
@@ -2935,6 +3047,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   };
 
   const handleMapUserInteract = () => {
+    finishOverviewAnimRef.current = null;
     if (cameraModeRef.current === 'fixed' && !isPlayingRef.current) {
       fixedEyeEditedRef.current = true;
       setHasCustomFixedEye(true);
@@ -3129,6 +3242,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
                         role="option"
                         aria-selected={active}
                         onClick={() => {
+                          finishOverviewAnimRef.current = null;
                           fixedEyeEditedRef.current = false;
                           if (mode === 'fixed' && !fixedEyeRef.current) {
                             fixedEyeRef.current = getDefaultFixedEye();
@@ -3366,7 +3480,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
             </div>
           )}
 
-          {!is2DFallback && mapReady && cameraMode === 'fixed' && !isPlaying && (
+          {!is2DFallback && mapReady && cameraMode === 'fixed' && !isPlaying && !hasFinished && (
             <div
               className={`pointer-events-none absolute inset-x-3 flex justify-center ${
                 showTelemetry && (telemetryMetrics.speed || (hasFinished && finalStats))
@@ -3706,7 +3820,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
               ref={telemetryOverlayRef}
               role="region"
               aria-label={lang === 'ja' ? 'トータルスタッツ' : 'Total Stats'}
-              className="pointer-events-none absolute inset-x-3 bottom-8 z-10 flex justify-center sm:bottom-7"
+              className="pointer-events-none absolute inset-x-3 bottom-10 z-10 flex justify-center sm:bottom-10"
             >
               <div className="flex max-w-full flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-[11px] font-medium tracking-wide text-white/85 drop-shadow-[0_2px_5px_rgba(0,0,0,0.95)] sm:gap-x-3 sm:text-xs">
                 <span className="whitespace-nowrap">
@@ -4277,7 +4391,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
           {/* Subtle Bottom-Right URL Watermark */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute bottom-1.5 right-3 select-none text-[11px] font-semibold tracking-wide text-white/85 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]"
+            className="pointer-events-none absolute bottom-[14px] right-3 select-none text-[13px] font-semibold leading-none tracking-wide text-white/85 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]"
           >
             pumpfoil3dreplay.cloud.run
           </div>

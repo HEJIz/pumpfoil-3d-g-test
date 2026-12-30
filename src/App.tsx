@@ -170,6 +170,8 @@ export default function App() {
   const [pendingUploadToGroup, setPendingUploadToGroup] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const hasAutoSelectedGroupSessionRef = useRef(false);
+  const userLoadedSessionRef = useRef(false);
   const t = UI_TEXT[lang];
 
   const myMember = useMemo(
@@ -293,7 +295,18 @@ export default function App() {
     );
     const unsubSessions = subscribeGroupSessions(
       activeGroupId,
-      (list) => setGroupSessions(list),
+      (list) => {
+        setGroupSessions(list);
+        if (
+          !hasAutoSelectedGroupSessionRef.current &&
+          !userLoadedSessionRef.current &&
+          list.length > 0
+        ) {
+          hasAutoSelectedGroupSessionRef.current = true;
+          setSession(list[0]);
+          setSelectedRunIndex(null);
+        }
+      },
       handleDenied,
     );
 
@@ -448,7 +461,7 @@ export default function App() {
         const text = await res.text();
         const parsed = parsePumpfoilGpx(text, SAMPLE_GPX_NAME);
         if (!cancelled) {
-          setSession(parsed);
+          setSession((prev) => prev ?? parsed);
         }
       } catch (err) {
         if (!cancelled) console.error(err);
@@ -504,6 +517,7 @@ export default function App() {
       try {
         const raw = await gpxFile.text();
         const parsed = parsePumpfoilGpx(raw, gpxFile.name);
+        userLoadedSessionRef.current = true;
         setSession(parsed);
         setSelectedRunIndex(null);
         setBanner(
@@ -547,6 +561,7 @@ export default function App() {
             prevSelectedStart != null
               ? saved.runs.find((r) => Math.abs(r.startElapsedSec - prevSelectedStart) < 0.05)
               : undefined;
+          userLoadedSessionRef.current = true;
           setSession(saved);
           setSelectedRunIndex(remappedRun ? remappedRun.index : null);
           setSaveModalOpen(false);
@@ -1021,6 +1036,7 @@ export default function App() {
           }
         }}
         onReplaySession={(targetSession, runIndex) => {
+          userLoadedSessionRef.current = true;
           setSession(targetSession);
           setSelectedRunIndex(runIndex ?? null);
         }}
