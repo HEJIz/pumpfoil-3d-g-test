@@ -438,6 +438,167 @@ function downsampleTrack(
   return { track, truncationWarning };
 }
 
+function smoothRawGps(
+  raw: RawPoint[],
+  hasExplicitDist: boolean[],
+  hasExplicitSpeed: boolean[],
+): void {
+  const n = raw.length;
+  if (n < 3) return;
+
+  const GAP_SEC = 3.0;
+  const SIGMA_SEC = 0.75;
+  const WINDOW_SEC = 2.0;
+  const twoSigmaSq = 2 * SIGMA_SEC * SIGMA_SEC;
+
+  // 1. Split into contiguous segments at GPS gaps so rest jumps are never smoothed across
+  const segments: Array<[number, number]> = [];
+  let segStart = 0;
+  for (let i = 1; i < n; i++) {
+    if (raw[i].t - raw[i - 1].t > GAP_SEC) {
+      segments.push([segStart, i - 1]);
+      segStart = i;
+    }
+  }
+  segments.push([segStart, n - 1]);
+
+  // 2. Spike removal (cold-start jumps and single-point GPS glitches) per segment
+  for (const [start, end] of segments) {
+    const len = end - start + 1;
+    if (len < 3) continue;
+
+    const isSpike = new Array<boolean>(n).fill(false);
+    for (let i = start; i <= end; i++) {
+      const prevIdx = i > start ? i - 1 : -1;
+      const nextIdx = i < end ? i + 1 : -1;
+
+      if (prevIdx >= 0 && nextIdx >= 0) {
+        const dPrev = haversineMeters(raw[prevIdx].lat, raw[prevIdx].lng, raw[i].lat, raw[i].lng);
+        const dNext = haversineMeters(raw[i].lat, raw[i].lng, raw[nextIdx].lat, raw[nextIdx].lng);
+        const dSpan = haversineMeters(raw[prevIdx].lat, raw[prevIdx].lng, raw[nextIdx].lat, raw[nextIdx].lng);
+        const dtPrev = Math.max(0.1, raw[i].t - raw[prevIdx].t);
+        const dtNext = Math.max(0.1, raw[nextIdx].t - raw[i].t);
+        const vPrev = dPrev / dtPrev;
+        const vNext = dNext / dtNext;
+        const repSpeed = hasExplicitSpeed[i] ? raw[i].s : Math.min(vPrev, vNext);
+        const speedLimit = hasExplicitSpeed[i] ? Math.max(8.5, repSpeed * 1.8 + 2.5) : 10.0;
+
+        // Flag if point jumps away and snaps back, or exceeds physical speed limit on both sides
+        const roundTripSpike = dPrev + dNext > Math.max(8.0, dSpan * 2.8);
+        const bothFast = vPrev > speedLimit && vNext > speedLimit;
+        if (roundTripSpike || bothFast) {
+          isSpike[i] = true;
+        }
+      }
+    }
+
+    // Also flag leading/trailing cold-start jumps relative to the first/last clean neighbor
+    if (end - start >= 2) {
+      const firstCheckMax = Math.min(end - 1, start + 5);
+      for (let i = start; i <= firstCheckMax; i++) {
+        if (isSpike[i]) continue;
+        const dNext = haversineMeters(raw[i].lat, raw[i].lng, raw[i + 1].lat, raw[i + 1].lng);
+        const dtNext = Math.max(0.1, raw[i + 1].t - raw[i].t);
+        const vNext = dNext / dtNext;
+        const limit = hasExplicitSpeed[i] ? Math.max(6.0, raw[i].s * 1.8 + 2.5) : 9.0;
+        if (vNext > limit) {
+          isSpike[i] = true;
+        } else {
+          break;
+        }
+      }
+    }
+
+    // Replace flagged spikes by linear interpolation between nearest clean neighbors in segment
+    for (let i = start; i <= end; i++) {
+      if (!isSpike[i]) continue;
+      let left = i - 1;
+      while (left >= start && isSpike[left]) left--;
+      let right = i + 1;
+      while (right <= end && isSpike[right]) right++;
+
+      if (left >= start && right <= end) {
+        const spanT = Math.max(0.001, raw[right].t - raw[left].t);
+        const frac = (raw[i].t - raw[left].t) / spanT;
+        raw[i].lat = raw[left].lat + (raw[right].lat - raw[left].lat) * frac;
+        raw[i].lng = raw[left].lng + (raw[right].lng - raw[left].lng) * frac;
+      } else if (right <= end) {
+        raw[i].lat = raw[right].lat;
+        raw[i].lng = raw[right].lng;
+      } else if (left >= start) {
+        raw[i].lat = raw[left].lat;
+        raw[i].lng = raw[left].lng;
+      }
+    }
+  }
+
+  // 3. Light time-based Gaussian coordinate smoothing (preserves segment endpoints)
+  const outLat = new Float64Array(n);
+  const outLng = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    outLat[i] = raw[i].lat;
+    outLng[i] = raw[i].lng;
+  }
+
+  for (const [start, end] of segments) {
+    if (end - start < 2) continue;
+    for (let i = start + 1; i < end; i++) {
+      const ti = raw[i].t;
+      let wSum = 0;
+      let latSum = 0;
+      let lngSum = 0;
+      for (let j = i; j >= start && ti - raw[j].t <= WINDOW_SEC; j--) {
+        const dt = raw[j].t - ti;
+        const w = Math.exp(-(dt * dt) / twoSigmaSq);
+        wSum += w;
+        latSum += raw[j].lat * w;
+        lngSum += raw[j].lng * w;
+      }
+      for (let j = i + 1; j <= end && raw[j].t - ti <= WINDOW_SEC; j++) {
+        const dt = raw[j].t - ti;
+        const w = Math.exp(-(dt * dt) / twoSigmaSq);
+        wSum += w;
+        latSum += raw[j].lat * w;
+        lngSum += raw[j].lng * w;
+      }
+      if (wSum > 0) {
+        outLat[i] = latSum / wSum;
+        outLng[i] = lngSum / wSum;
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    raw[i].lat = outLat[i];
+    raw[i].lng = outLng[i];
+  }
+
+  // 4. Recompute distance (and speed fallback only if not explicitly provided by GPX).
+  // When <distance> is absent but Doppler <speed> is present, integrate <speed>
+  // trapezoidally so distance matches watch/FoilMotion without over-smoothing coordinates.
+  let cumDist = hasExplicitDist[0] ? raw[0].d : 0;
+  for (let i = 1; i < n; i++) {
+    const rawDt = raw[i].t - raw[i - 1].t;
+    const dt = Math.max(0.1, rawDt);
+    const stepDist = haversineMeters(raw[i - 1].lat, raw[i - 1].lng, raw[i].lat, raw[i].lng);
+    if (!hasExplicitDist[i]) {
+      if (hasExplicitSpeed[i] && hasExplicitSpeed[i - 1]) {
+        if (rawDt > 0 && rawDt <= GAP_SEC) {
+          cumDist += Math.max(0, ((raw[i - 1].s + raw[i].s) / 2) * rawDt);
+        }
+      } else {
+        cumDist += stepDist;
+      }
+      raw[i].d = cumDist;
+    } else {
+      cumDist = raw[i].d;
+    }
+    if (!hasExplicitSpeed[i]) {
+      raw[i].s = Math.min(20, stepDist / dt);
+    }
+  }
+}
+
 export function parsePumpfoilGpx(xmlText: string, fileName: string): PumpfoilSession {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
@@ -446,6 +607,8 @@ export function parsePumpfoilGpx(xmlText: string, fileName: string): PumpfoilSes
     throw new Error('GPXファイルのXML解析に失敗しました。有効なGPXファイルを選択してください。');
   }
 
+  const gpxRoot = doc.getElementsByTagName('gpx')[0] ?? null;
+  const gpxCreator = gpxRoot?.getAttribute('creator') || '';
   const metadata = doc.getElementsByTagName('metadata')[0] ?? null;
   const trk = doc.getElementsByTagName('trk')[0] ?? null;
   const metaName = findDirectTextByLocalName(metadata, 'name');
@@ -456,12 +619,18 @@ export function parsePumpfoilGpx(xmlText: string, fileName: string): PumpfoilSes
     'GPS Device';
   const metaTime = findDirectTextByLocalName(metadata, 'time');
 
+  // FoilMotion exports are already resampled & smoothed; skip extra smoothing
+  const isFoilMotion =
+    /foilmotion/i.test(gpxCreator) || /foilmotion/i.test(deviceMeta);
+
   const trkpts = Array.from(doc.getElementsByTagName('trkpt'));
   if (trkpts.length < 2) {
     throw new Error('GPXファイル内に有効なトラックポイントが見つかりませんでした。');
   }
 
   const raw: RawPoint[] = [];
+  const hasExplicitDist: boolean[] = [];
+  const hasExplicitSpeed: boolean[] = [];
   let startTimeMs = 0;
   let cumulativeDist = 0;
 
@@ -486,8 +655,10 @@ export function parsePumpfoilGpx(xmlText: string, fileName: string): PumpfoilSes
     const powerStr = findChildTextByLocalName(ext, ['power', 'watts']);
     const hrStr = findChildTextByLocalName(ext, ['hr', 'heartrate']);
 
-    let d = distStr != null && Number.isFinite(Number(distStr)) ? Number(distStr) : NaN;
-    let s = speedStr != null && Number.isFinite(Number(speedStr)) ? Number(speedStr) : NaN;
+    const explicitDist = distStr != null && Number.isFinite(Number(distStr));
+    const explicitSpeed = speedStr != null && Number.isFinite(Number(speedStr));
+    let d = explicitDist ? Number(distStr) : NaN;
+    let s = explicitSpeed ? Number(speedStr) : NaN;
 
     if (raw.length > 0) {
       const prev = raw[raw.length - 1];
@@ -508,6 +679,8 @@ export function parsePumpfoilGpx(xmlText: string, fileName: string): PumpfoilSes
       cumulativeDist = d;
     }
 
+    hasExplicitDist.push(explicitDist);
+    hasExplicitSpeed.push(explicitSpeed);
     raw.push({
       timeMs,
       timeIso: timeIso || new Date(timeMs).toISOString(),
@@ -525,6 +698,10 @@ export function parsePumpfoilGpx(xmlText: string, fileName: string): PumpfoilSes
 
   if (raw.length < 2) {
     throw new Error('有効なGPS座標を含むポイントが不足しています。');
+  }
+
+  if (!isFoilMotion) {
+    smoothRawGps(raw, hasExplicitDist, hasExplicitSpeed);
   }
 
   const { runs, pointRunIdx } = detectRuns(raw);
