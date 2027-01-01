@@ -749,9 +749,15 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
     [runPoints, cumulativePumps, runDurationSec],
   );
 
-  const pointHeadings = useMemo(() => {
+  const headingInfo = useMemo(() => {
     const n = smoothedCoords.length;
-    if (n === 0) return [];
+    if (n === 0) {
+      return {
+        pointHeadings: [] as number[],
+        isLowSpeedFlags: [] as boolean[],
+        lastValidFlightIdx: 0,
+      };
+    }
     const HOLD_REPORTED_SPEED_MS = 2.0;
     const HOLD_GPS_SPEED_MS = 1.4;
 
@@ -778,56 +784,34 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       lastValidFlightIdx--;
     }
 
-    const isLowSpeed = (i: number) =>
-      i > lastValidFlightIdx ||
-      stepGpsSpeed[i] < HOLD_GPS_SPEED_MS ||
-      (runPoints[i]?.s ?? 0) < HOLD_REPORTED_SPEED_MS;
-
-    const rawBearings: number[] = [];
+    const isLowSpeedFlags = new Array<boolean>(n);
     for (let i = 0; i < n; i++) {
-      if (i > 0 && isLowSpeed(i)) {
-        rawBearings.push(rawBearings[i - 1]);
+      isLowSpeedFlags[i] =
+        i > lastValidFlightIdx ||
+        (stepGpsSpeed[i] < 0.35 && (runPoints[i]?.s ?? 0) < 0.8);
+    }
+
+    const pointHeadings: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (i > 0 && isLowSpeedFlags[i]) {
+        pointHeadings.push(pointHeadings[i - 1]);
         continue;
       }
-      const loIdx = Math.max(0, i - 2);
-      // Do not look ahead into the touchdown/rebound tail
-      const hiIdx = Math.min(lastValidFlightIdx, i + 2);
-      const a = smoothedCoords[loIdx];
-      const b = smoothedCoords[Math.max(loIdx, hiIdx)];
+      // Forward chord aligned with the upcoming trail segment (no backward lag)
+      const hiIdx = Math.min(lastValidFlightIdx, i + 1);
+      const a = smoothedCoords[i];
+      const b = smoothedCoords[hiIdx];
       const distSq = (b.lat - a.lat) ** 2 + (b.lng - a.lng) ** 2;
-      if (distSq < 1e-12) {
-        rawBearings.push(rawBearings[i - 1] ?? 0);
+      if (hiIdx <= i || distSq < 1e-12) {
+        pointHeadings.push(pointHeadings[i - 1] ?? 0);
       } else {
-        rawBearings.push(computeBearingDeg(a.lat, a.lng, b.lat, b.lng));
+        pointHeadings.push(computeBearingDeg(a.lat, a.lng, b.lat, b.lng));
       }
     }
 
-    // 2-pass circular smoothing removes noisy 1Hz GPS bearing jitter
-    // while strictly holding headings across low-speed & touchdown-tail points
-    let smoothed = rawBearings;
-    for (let pass = 0; pass < 2; pass++) {
-      if (smoothed.length < 3) break;
-      const next = smoothed.slice();
-      for (let i = 1; i < smoothed.length - 1; i++) {
-        if (isLowSpeed(i)) {
-          next[i] = next[i - 1];
-          continue;
-        }
-        const prevIdx = i - 1;
-        const nextIdx = Math.min(lastValidFlightIdx, i + 1);
-        const r0 = (smoothed[prevIdx] * Math.PI) / 180;
-        const r1 = (smoothed[i] * Math.PI) / 180;
-        const r2 = (smoothed[nextIdx] * Math.PI) / 180;
-        const sinSum = Math.sin(r0) * 0.25 + Math.sin(r1) * 0.5 + Math.sin(r2) * 0.25;
-        const cosSum = Math.cos(r0) * 0.25 + Math.cos(r1) * 0.5 + Math.cos(r2) * 0.25;
-        if (sinSum * sinSum + cosSum * cosSum > 1e-6) {
-          next[i] = ((Math.atan2(sinSum, cosSum) * 180) / Math.PI + 360) % 360;
-        }
-      }
-      smoothed = next;
-    }
-    return smoothed;
+    return { pointHeadings, isLowSpeedFlags, lastValidFlightIdx };
   }, [smoothedCoords, runPoints]);
+  const pointHeadings = headingInfo.pointHeadings;
 
   const sampleAt = useCallback(
     (relSec: number): InterpolatedSample => {
@@ -882,6 +866,60 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
         ? catmullRom(cPrev.lng, c0.lng, c1.lng, cNext.lng, frac)
         : c0.lng + (c1.lng - c0.lng) * frac;
 
+      const evalSplinePos = (tSec: number): { lat: number; lng: number } => {
+        let a = 0;
+        let b = runPoints.length - 1;
+        while (a + 1 < b) {
+          const mid = (a + b) >> 1;
+          if (runPoints[mid].t <= tSec) a = mid;
+          else b = mid;
+        }
+        const q0 = runPoints[a];
+        const q1 = runPoints[b];
+        const qSpan = Math.max(0.001, q1.t - q0.t);
+        const qFrac = Math.max(0, Math.min(1, (tSec - q0.t) / qSpan));
+        const pIdx = Math.max(0, a - 1);
+        const nIdx = Math.min(runPoints.length - 1, b + 1);
+        const qPrev = runPoints[pIdx];
+        const qNext = runPoints[nIdx];
+        const scPrev = smoothedCoords[pIdx] ?? qPrev;
+        const sc0 = smoothedCoords[a] ?? q0;
+        const sc1 = smoothedCoords[b] ?? q1;
+        const scNext = smoothedCoords[nIdx] ?? qNext;
+        const splineOk =
+          qSpan <= 5.0 &&
+          q0.t - qPrev.t <= 5.0 &&
+          qNext.t - q1.t <= 5.0 &&
+          Math.abs(sc1.lat - sc0.lat) < 0.001 &&
+          Math.abs(sc1.lng - sc0.lng) < 0.001;
+        return {
+          lat: splineOk
+            ? catmullRom(scPrev.lat, sc0.lat, sc1.lat, scNext.lat, qFrac)
+            : sc0.lat + (sc1.lat - sc0.lat) * qFrac,
+          lng: splineOk
+            ? catmullRom(scPrev.lng, sc0.lng, sc1.lng, scNext.lng, qFrac)
+            : sc0.lng + (sc1.lng - sc0.lng) * qFrac,
+        };
+      };
+
+      const { isLowSpeedFlags, lastValidFlightIdx } = headingInfo;
+      const maxFlightT = runPoints[lastValidFlightIdx]?.t ?? targetT;
+      let headingDeg = pointHeadings[lo] ?? 0;
+      if (!isLowSpeedFlags[lo] && targetT < maxFlightT - 0.05) {
+        const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+        let aheadPos = evalSplinePos(Math.min(maxFlightT, targetT + 0.45));
+        let dLatM = (aheadPos.lat - lat) * 111320;
+        let dLngM = (aheadPos.lng - lng) * 111320 * cosLat;
+        if (Math.hypot(dLatM, dLngM) < 1.2 && targetT + 0.45 < maxFlightT) {
+          aheadPos = evalSplinePos(Math.min(maxFlightT, targetT + 0.9));
+          dLatM = (aheadPos.lat - lat) * 111320;
+          dLngM = (aheadPos.lng - lng) * 111320 * cosLat;
+        }
+        if (dLatM * dLatM + dLngM * dLngM > 0.04) {
+          headingDeg = computeBearingDeg(lat, lng, aheadPos.lat, aheadPos.lng);
+        }
+      }
+
       return {
         elapsedSec: Math.max(0, Math.min(runDurationSec, relSec)),
         lat,
@@ -892,7 +930,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
         cadenceSpm: p0.c + (p1.c - p0.c) * frac,
         powerW: p0.p + (p1.p - p0.p) * frac,
         hrBpm: p0.h > 0 && p1.h > 0 ? p0.h + (p1.h - p0.h) * frac : p0.h || p1.h,
-        headingDeg: lerpAngleDeg(pointHeadings[lo] ?? 0, pointHeadings[hi] ?? 0, frac),
+        headingDeg,
         pointIdx: lo,
       };
     },
@@ -900,6 +938,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       runPoints,
       smoothedCoords,
       runDurationSec,
+      headingInfo,
       pointHeadings,
       session.summary.centerLat,
       session.summary.centerLng,
@@ -1568,6 +1607,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   const holdPlaybackRef = useRef(holdPlayback);
   const mapReadyRef = useRef(false);
   const forceRenderFrameRef = useRef(true);
+  const forceCameraUpdateRef = useRef(true);
   const runPointsRef = useRef(runPoints);
   const smoothedCoordsRef = useRef(smoothedCoords);
   const runBoundsRef = useRef(runBounds);
@@ -1623,10 +1663,12 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
   }, [playbackRate]);
   useEffect(() => {
     cameraModeRef.current = cameraMode;
+    forceCameraUpdateRef.current = true;
     forceRenderFrameRef.current = true;
   }, [cameraMode]);
   useEffect(() => {
     cameraZoomRef.current = cameraZoom;
+    forceCameraUpdateRef.current = true;
     forceRenderFrameRef.current = true;
   }, [cameraZoom]);
   useEffect(() => {
@@ -2047,6 +2089,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
         mapReadyRef.current = true;
         setMapReady(true);
         syncStaticOverlaysRef.current();
+        forceCameraUpdateRef.current = true;
         forceRenderFrameRef.current = true;
         resyncTimer = window.setTimeout(() => {
           syncStaticOverlaysRef.current();
@@ -2222,9 +2265,12 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
       }
 
       const forced = forceRenderFrameRef.current;
+      const forceCameraUpdate = forceCameraUpdateRef.current;
       const shouldUpdate3D =
         effectivePlaying ||
         forced ||
+        forceCameraUpdate ||
+        snapCameraRef.current ||
         finishOverviewAnimRef.current !== null ||
         ripplesRef.current.length > 0 ||
         (!holdPlaybackRef.current && cameraModeRef.current === 'orbit');
@@ -2290,11 +2336,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
           smoothCameraHeadingRef.current = sample.headingDeg;
           smoothOverviewHeadingRef.current = sample.headingDeg;
         } else {
-          smoothBoardHeadingRef.current = lerpAngleDeg(
-            smoothBoardHeadingRef.current,
-            sample.headingDeg,
-            dampFactor(4.8 * rateScale, dtSec),
-          );
+          smoothBoardHeadingRef.current = sample.headingDeg;
           smoothCameraHeadingRef.current = lerpAngleDeg(
             smoothCameraHeadingRef.current,
             sample.headingDeg,
@@ -2361,6 +2403,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
             });
           }
           snapCameraRef.current = false;
+          forceCameraUpdateRef.current = false;
           forceRenderFrameRef.current = false;
         }
 
@@ -2667,7 +2710,10 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
             }
           } else if (
             !userAdjustingFixed &&
-            (effectivePlaying || forced || (!holdPlaybackRef.current && cameraModeRef.current === 'orbit'))
+            (effectivePlaying ||
+              forceCameraUpdate ||
+              snapCameraRef.current ||
+              (!holdPlaybackRef.current && cameraModeRef.current === 'orbit'))
           ) {
             const mode = cameraModeRef.current;
             const zoomFactor = CAMERA_ZOOM_FACTOR[cameraZoomRef.current];
@@ -2679,7 +2725,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
               const targetLng = sample.lng;
               const targetAlt = baseElevationRef.current + FIXED_TARGET_HEIGHT_M;
 
-              if (snapCameraRef.current || (forced && !effectivePlaying)) {
+              if (snapCameraRef.current || (forceCameraUpdate && !effectivePlaying)) {
                 smoothCamLatRef.current = targetLat;
                 smoothCamLngRef.current = targetLng;
                 smoothCamAltRef.current = targetAlt;
@@ -2790,7 +2836,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
                 targetRange = 56 * zoomFactor;
               }
 
-              if (snapCameraRef.current || (forced && !effectivePlaying)) {
+              if (snapCameraRef.current || (forceCameraUpdate && !effectivePlaying)) {
                 smoothCamLatRef.current = targetLat;
                 smoothCamLngRef.current = targetLng;
                 smoothCamAltRef.current = targetAlt;
@@ -2819,6 +2865,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
             }
           }
         }
+        forceCameraUpdateRef.current = false;
         forceRenderFrameRef.current = false;
       }
 
@@ -2922,6 +2969,7 @@ export const Replay3DStage: React.FC<Replay3DStageProps> = ({
     pumpCountRef.current = estPumps;
     lastPumpFlashAtRef.current = 0;
     ripplesRef.current = [];
+    forceCameraUpdateRef.current = true;
     forceRenderFrameRef.current = true;
     setHasFinished(isEnd);
     const sample = sampleAt(clamped);

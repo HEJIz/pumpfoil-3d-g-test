@@ -379,6 +379,7 @@ export const UI_TEXT = {
     guideNotesHeading: 'データに関する注意事項',
     guideNotes: [
       '加速度・ケイデンス（ストローク数）が記録されていない GPX データでは、パンプのアクション（ボードの上下動・波紋・回数）はフライト速度と加速度変化から計算した「推定値」で再生されます（HUD に「推定」と表示）。',
+      'FoilMotion 以外の GPX ファイルは、読み込み時に GPS のスパイク除去と軽めの座標スムージングを自動適用します（距離タグが無く速度タグがある場合は、速度の積分値から距離を算出します）。',
       'GPX ファイルを読み込んだだけではローカルプレビューとして扱われ、「グループ保存」を押したセッションのみ参加中のグループメンバーへ共有・蓄積されます。',
     ],
     guideDontShowAgain: '次回から起動時に表示しない',
@@ -617,6 +618,7 @@ export const UI_TEXT = {
     guideNotesHeading: 'Important Notes',
     guideNotes: [
       'When a GPX file has no accelerometer or cadence data, pump actions, oscillation, ripples, and pump counts are estimated from flight speed changes, marked "EST" on the HUD.',
+      'For non-FoilMotion GPX files, GPS spike removal and light coordinate smoothing are applied automatically on import (when <distance> is absent but <speed> is present, distance is computed by integrating <speed>).',
       'Dropped GPX files remain local previews until you explicitly click "Save to Group", which shares them exclusively with members of your selected local group.',
     ],
     guideDontShowAgain: "Don't show again on startup",
